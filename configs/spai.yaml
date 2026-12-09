@@ -1,3 +1,4 @@
+# Modifications: This configuration has been modified from the original SPAI implementation.
 MODEL:
   SID_APPROACH: "freq_restoration"
   TYPE: vit
