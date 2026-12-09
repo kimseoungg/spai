@@ -8,6 +8,7 @@
 opencv-python~=4.10.0.84
 pyyaml~=6.0.1
 scipy~=1.14.0
+scikit-learn~=1.5.1
 tensorboard
 termcolor~=2.4.0
 timm==0.4.12

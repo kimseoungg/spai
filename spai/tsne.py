@@ -16,13 +16,15 @@
 
 from pathlib import Path
 from typing import Union
+import warnings
 
 import torch
-import tsnecuda
 import matplotlib.pyplot as plt
+from sklearn.manifold import TSNE
 
 
 class Hook:
+
     def __init__(self, name, module, aggregator: dict[str, list[torch.Tensor]]):
         self.name = name
         self.hook = module.register_forward_hook(self.hook_fn)
@@ -37,6 +39,33 @@ class Hook:
         self.hook.remove()
 
 
+def _run_tsne(features: torch.Tensor, perplexity: float):
+    features = features.numpy().astype("float32", copy=False)
+
+    return TSNE(
+        n_components=2,
+        perplexity=float(perplexity),
+        init="pca",
+        learning_rate="auto",
+        random_state=42,
+    ).fit_transform(features)
+
+
+def _save_tsne_plot(features, targets, plot_file, perplexity):
+    tsne_embed = _run_tsne(features, perplexity)
+
+    plt.figure(figsize=(5, 5))
+    plt.scatter(
+        tsne_embed[:, 1],
+        tsne_embed[:, 0],
+        c=targets.numpy(),
+        cmap="PiYG",
+        marker=".",
+    )
+    plt.savefig(plot_file)
+    plt.close()
+
+
 @torch.no_grad()
 def visualize_tsne(
     config,
@@ -47,6 +76,8 @@ def visualize_tsne(
     verbose: bool = True,
 ):
     model.eval()
+    device = next(model.parameters()).device
+
     embeddings: dict[str, Union[list[torch.Tensor], torch.Tensor]] = {}
     sca_embeddings: dict[str, Union[list[torch.Tensor], torch.Tensor]] = {}
     targets: list[torch.Tensor] = []
@@ -56,75 +87,141 @@ def visualize_tsne(
         assert isinstance(images, list)
         assert len(images) == 1, "Batch size required to be set to 1."
 
-        hook = Hook(str(dataset_idx.item()), model.mfvit.features_processor, embeddings)
-        sca_hook = Hook(str(dataset_idx.item()), model.to_out, sca_embeddings)
+        sample_id = str(dataset_idx.item())
 
-        # In case of arbitrary resolution models the batch is provided as a list of tensors.
-        images = [img.cuda(non_blocking=True) for img in images]
-        # Remove views dimension. Always 1 during inference.
-        images = [img.squeeze(dim=1) for img in images]
-        # Compute output.
-        model(images, config.MODEL.FEATURE_EXTRACTION_BATCH)
-
-        hook.close()
-        sca_hook.close()
-        embeddings[str(dataset_idx.item())] = torch.cat(embeddings[str(dataset_idx.item())], dim=0)
-        sca_embeddings[str(dataset_idx.item())] = torch.cat(
-            sca_embeddings[str(dataset_idx.item())], dim=0
+        hook = Hook(
+            sample_id,
+            model.mfvit.features_processor,
+            embeddings,
         )
-        targets.append(target.repeat(embeddings[str(dataset_idx.item())].size(0)))
+        sca_hook = Hook(
+            sample_id,
+            model.to_out,
+            sca_embeddings,
+        )
+
+        try:
+            # Arbitrary-resolution inputs are provided as a list of tensors.
+            images = [
+                img.to(device, non_blocking=(device.type == "cuda"))
+                for img in images
+            ]
+
+            # Remove views dimension. Always 1 during inference.
+            images = [img.squeeze(dim=1) for img in images]
+
+            model(images, config.MODEL.FEATURE_EXTRACTION_BATCH)
+
+        finally:
+            hook.close()
+            sca_hook.close()
+
+        embeddings[sample_id] = torch.cat(
+            embeddings[sample_id],
+            dim=0,
+        )
+        sca_embeddings[sample_id] = torch.cat(
+            sca_embeddings[sample_id],
+            dim=0,
+        )
+
+        targets.append(
+            target.repeat(embeddings[sample_id].size(0))
+        )
         sca_targets.append(target)
 
-    embeddings: torch.Tensor = torch.cat(
-        [embeddings[str(i)] for i in range(len(embeddings))], dim=0
+    if not embeddings:
+        warnings.warn("No embeddings were collected. Skipping t-SNE.")
+        return
+
+    embeddings = torch.cat(
+        [embeddings[str(i)] for i in range(len(embeddings))],
+        dim=0,
     )
-    targets: torch.Tensor = torch.cat(targets, dim=0).long()
-    sca_embeddings: torch.Tensor = torch.cat(
-        [sca_embeddings[str(i)] for i in range(len(sca_embeddings))], dim=0
+    targets = torch.cat(targets, dim=0).long()
+
+    sca_embeddings = torch.cat(
+        [sca_embeddings[str(i)] for i in range(len(sca_embeddings))],
+        dim=0,
     ).squeeze(dim=1)
-    sca_targets: torch.Tensor = torch.cat(sca_targets, dim=0).long()
 
-    for perplexity in [10 * i for i in range(2, 11)]:
-        # Embed the spectral vectors for each patch of the image.
-        tsne_embed = tsnecuda.TSNE(perplexity=perplexity).fit_transform(embeddings.numpy())
-        plt.figure(figsize=(5, 5))
-        plt.scatter(tsne_embed[:, 1], tsne_embed[:, 0], c=targets.numpy(),
-                    cmap='PiYG', marker='.')
-        plot_file: Path = (Path(config.OUTPUT) / "embeds_viz"
-                           / f"{data_name}_spectral_vectors_p={perplexity}.png")
-        plot_file.parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(plot_file)
-        plt.close()
+    sca_targets = torch.cat(sca_targets, dim=0).long()
 
-        # Embed the values of spectral reconstruction similarity.
-        tsne_embed = tsnecuda.TSNE(perplexity=perplexity).fit_transform(embeddings[:, :72].numpy())
-        plt.figure(figsize=(5, 5))
-        plt.scatter(tsne_embed[:, 1], tsne_embed[:, 0], c=targets.numpy(),
-                    cmap='PiYG', marker='.')
-        plot_file: Path = (Path(config.OUTPUT) / "embeds_viz"
-                           / f"{data_name}_srs_p={perplexity}.png")
-        plot_file.parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(plot_file)
-        plt.close()
+    def get_perplexities(sample_count: int) -> list[float]:
+        if sample_count < 2:
+            return []
 
-        # Embed the spectral vectors for each patch of the image.
-        tsne_embed = tsnecuda.TSNE(perplexity=perplexity).fit_transform(embeddings[:, 72:].numpy())
-        plt.figure(figsize=(5, 5))
-        plt.scatter(tsne_embed[:, 1], tsne_embed[:, 0], c=targets.numpy(),
-                    cmap='PiYG', marker='.')
-        plot_file: Path = (Path(config.OUTPUT) / "embeds_viz"
-                           / f"{data_name}_scv_p={perplexity}.png")
-        plot_file.parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(plot_file)
-        plt.close()
+        values = [
+            float(p)
+            for p in range(20, 101, 10)
+            if p < sample_count
+        ]
 
-        # Embed image-level spectral vectors for each patch of the image.
-        tsne_embed = tsnecuda.TSNE(perplexity=perplexity).fit_transform(sca_embeddings.numpy())
-        plt.figure(figsize=(5, 5))
-        plt.scatter(tsne_embed[:, 1], tsne_embed[:, 0], c=sca_targets.numpy(),
-                    cmap='PiYG', marker='.')
-        plot_file: Path = (Path(config.OUTPUT) / "embeds_viz"
-                           / f"{data_name}_image_features_p={perplexity}.png")
-        plot_file.parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(plot_file)
-        plt.close()
+        if not values:
+            values = [
+                min(5.0, max(1.0, (sample_count - 1) / 3))
+            ]
+
+        return values
+
+    patch_perplexities = get_perplexities(embeddings.size(0))
+    image_perplexities = get_perplexities(sca_embeddings.size(0))
+
+    if not patch_perplexities:
+        warnings.warn("Insufficient patch embeddings for t-SNE.")
+        return
+
+    output_dir = Path(config.OUTPUT) / "embeds_viz"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # Patch-level spectral features.
+    for perplexity in patch_perplexities:
+
+        plot_file = (
+            output_dir
+            / f"{data_name}_spectral_vectors_p={perplexity}.png"
+        )
+        _save_tsne_plot(
+            embeddings,
+            targets,
+            plot_file,
+            perplexity,
+        )
+
+        plot_file = (
+            output_dir
+            / f"{data_name}_srs_p={perplexity}.png"
+        )
+        _save_tsne_plot(
+            embeddings[:, :72],
+            targets,
+            plot_file,
+            perplexity,
+        )
+
+        plot_file = (
+            output_dir
+            / f"{data_name}_scv_p={perplexity}.png"
+        )
+        _save_tsne_plot(
+            embeddings[:, 72:],
+            targets,
+            plot_file,
+            perplexity,
+        )
+
+    # Image-level spectral features.
+    if not image_perplexities:
+        warnings.warn("Insufficient image-level embeddings for t-SNE.")
+    else:
+        for perplexity in image_perplexities:
+            plot_file = (
+                output_dir
+                / f"{data_name}_image_features_p={perplexity}.png"
+            )
+            _save_tsne_plot(
+                sca_embeddings,
+                sca_targets,
+                plot_file,
+                perplexity,
+            )

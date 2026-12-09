@@ -50,6 +50,8 @@ from spai.logger import create_logger
 from spai.utils import (
     load_pretrained,
     save_checkpoint,
+    load_checkpoint,
+    auto_resume_helper,
     get_grad_norm,
     find_pretrained_checkpoints,
     inf_nan_to_num
@@ -67,6 +69,31 @@ except ImportError:
 cv2.setNumThreads(1)
 logger: Optional[logging.Logger] = None
 
+def init_neptune_run(name: str, tags: list[str]):
+    """
+    Initialize Neptune unless offline mode is requested.
+    """
+    mode = os.getenv("NEPTUNE_MODE", "").strip().lower()
+
+    if mode == "offline":
+        if logger is not None:
+            logger.info("Neptune logging disabled (offline mode).")
+        return None
+
+    return neptune.init_run(name=name, tags=tags)
+
+def get_device() -> torch.device:
+    """
+    Select the best available inference device.
+    Priority: Apple MPS > NVIDIA CUDA > CPU
+    """
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+
+    return torch.device("cpu")
 
 @click.group()
 def cli() -> None:
@@ -92,8 +119,12 @@ def cli() -> None:
 @click.option("--pretrained",
               type=click.Path(exists=True, dir_okay=False),
               help="path to pre-trained model")
-@click.option("--resume", is_flag=True,
-              help="resume from checkpoint")
+@click.option("--full-model-init",
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Initialize the entire SPAI model from a checkpoint.")
+@click.option("--resume",
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Path to a checkpoint to resume training from.")
 @click.option("--accumulation-steps", type=int, default=1,
               help="Gradient accumulation steps.")
 @click.option("--use-checkpoint", is_flag=True,
@@ -139,7 +170,8 @@ def train(
     csv_root_dir: Optional[Path],
     lmdb_path: Optional[Path],
     pretrained: Optional[Path],
-    resume: bool,
+    full_model_init: Optional[Path],
+    resume: Optional[Path],
     accumulation_steps: int,
     use_checkpoint: bool,
     amp_opt_level: str,
@@ -164,7 +196,7 @@ def train(
         "csv_root_dir": str(csv_root_dir),
         "lmdb_path": str(lmdb_path),
         "pretrained": str(pretrained) if pretrained is not None else None,
-        "resume": resume,
+        "resume": str(resume) if resume is not None else None,
         "accumulation_steps": accumulation_steps,
         "use_checkpoint": use_checkpoint,
         "amp_opt_level": amp_opt_level,
@@ -178,8 +210,26 @@ def train(
         "data_prefetch_factor": data_prefetch_factor,
         "opts": extra_options
     })
+    if full_model_init is not None and pretrained is not None:
+        raise click.ClickException(
+            "--full-model-init and --pretrained cannot be used together."
+        )
+    if resume is not None and full_model_init is not None:
+        raise click.ClickException(
+            "--resume and --full-model-init cannot be used together."
+        )
+
+    if resume is not None and pretrained is not None:
+        raise click.ClickException(
+            "--resume and --pretrained cannot be used together."
+        )
     if 'LOCAL_RANK' not in os.environ:
         os.environ['LOCAL_RANK'] = str(local_rank)
+
+    # Training currently runs on CPU, so disable CUDA Apex AMP.
+    config.defrost()
+    config.AMP_OPT_LEVEL = "O0"
+    config.freeze()
 
     if config.AMP_OPT_LEVEL != "O0":
         assert amp is not None, "amp not installed!"
@@ -189,7 +239,7 @@ def train(
     torch.manual_seed(seed)
     np.random.seed(seed)
     # random.seed(seed)
-    cudnn.benchmark = True
+    cudnn.benchmark = False
 
     if config.TRAIN.SCALE_LR:
         # Linear scale the learning rate according to total batch size - may not be optimal.
@@ -224,17 +274,44 @@ def train(
         config, logger, is_pretrain=False, is_test=False
     )
 
-    neptune_run = neptune.init_run(
+    neptune_run = init_neptune_run(
         name=config.TAG,
         tags=["mfm", "train", config.TRAIN.MODE, data_path.stem]
     )
 
     logger.info(f"Creating model:{config.MODEL.TYPE}/{config.MODEL.NAME}")
-    model = build_cls_model(config)
-    model.cuda()
-    logger.info(str(model))
 
+    model = build_cls_model(config)
+    device = torch.device("cpu")
+    model.to(device)
+
+    if full_model_init is not None:
+        logger.info(
+            f"Initializing full SPAI model from {full_model_init}"
+        )
+
+        checkpoint = torch.load(
+            full_model_init,
+            map_location="cpu",
+            weights_only=False,
+        )
+
+        if not isinstance(checkpoint, dict) or "model" not in checkpoint:
+            raise ValueError(
+                "Invalid checkpoint: expected a dictionary containing 'model'."
+            )
+
+        model.load_state_dict(checkpoint["model"], strict=True)
+
+        logger.info(
+            "Full SPAI model initialization completed successfully."
+        )
+
+        del checkpoint
+
+    logger.info(str(model))
     optimizer = build_optimizer(config, model, logger, is_pretrain=False)
+
     if config.AMP_OPT_LEVEL != "O0":
         model, optimizer = amp.initialize(model, optimizer, opt_level=config.AMP_OPT_LEVEL)
     model_without_ddp = model
@@ -246,14 +323,40 @@ def train(
         logger.info(f"number of GFLOPs: {flops / 1e9}")
 
     lr_scheduler = build_scheduler(config, optimizer, len(data_loader_train))
-    criterion: nn.Module = losses.build_loss(config)
+    # Resolve checkpoint for resuming training.
+    if (
+        full_model_init is None
+        and not config.MODEL.RESUME
+        and config.TRAIN.AUTO_RESUME
+    ):
+        resume_file = auto_resume_helper(config.OUTPUT, logger)
+
+        if resume_file is not None:
+            config.defrost()
+            config.MODEL.RESUME = resume_file
+            config.freeze()
+
+    if config.MODEL.RESUME:
+        load_checkpoint(
+            config,
+            model_without_ddp,
+            optimizer,
+            lr_scheduler,
+            logger,
+        )
+    criterion: nn.Module = losses.build_loss(config).to(device)
     logger.info(f"Loss: \n{criterion}")
 
-    if config.PRETRAINED:
-        load_pretrained(config, model_without_ddp.get_vision_transformer(), logger)
-    else:
-        model_without_ddp.unfreeze_backbone()
-        logger.info(f"No pretrained model. Backbone parameters are trainable.")
+    if not config.MODEL.RESUME and full_model_init is None:
+        if config.PRETRAINED:
+            load_pretrained(
+                config,
+                model_without_ddp.get_vision_transformer(),
+                logger,
+            )
+        else:
+            model_without_ddp.unfreeze_backbone()
+            logger.info("No pretrained model. Backbone parameters are trainable.")
 
     test_datasets_names, test_datasets, test_loaders = build_loader_test(config, logger)
 
@@ -366,7 +469,8 @@ def test(
 
     neptune_tags: list[str] = ["mfm", "test"]
     neptune_tags.extend([p.stem for p in test_csv])
-    neptune_run = neptune.init_run(
+
+    neptune_run = init_neptune_run(
         name=config.TAG,
         tags=neptune_tags
     )
@@ -374,13 +478,16 @@ def test(
     test_datasets_names, test_datasets, test_loaders = build_loader_test(config, logger,
                                                                          split=split)
     model_checkpoints: list[pathlib.Path] = find_pretrained_checkpoints(config)
-    criterion = losses.build_loss(config)
+    device = get_device()
+    logger.info(f"Using test device: {device}")
+
+    criterion = losses.build_loss(config).to(device)
 
     for i, model_ckpt in enumerate(model_checkpoints):
         if i == 0:
             logger.info(f"Creating model:{config.MODEL.TYPE}/{config.MODEL.NAME}")
         model = build_cls_model(config)
-        model.cuda()
+        model.to(device)
         if i == 0:
             logger.info(str(model))
             n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -413,10 +520,11 @@ def test(
                         f"Images: {len(test_dataset)} | AP: {ap:.3f}")
             logger.info(f"Test | {test_data_name} | Epoch {checkpoint_epoch}  | "
                         f"Images: {len(test_dataset)} | AUC: {auc:.3f}")
-            neptune_run[f"test/{test_data_name}/acc"].append(acc, step=checkpoint_epoch)
-            neptune_run[f"test/{test_data_name}/ap"].append(ap, step=checkpoint_epoch)
-            neptune_run[f"test/{test_data_name}/auc"].append(auc, step=checkpoint_epoch)
-            neptune_run[f"test/{test_data_name}/loss"].append(loss, step=checkpoint_epoch)
+            if neptune_run is not None:
+                neptune_run[f"test/{test_data_name}/acc"].append(acc, step=checkpoint_epoch)
+                neptune_run[f"test/{test_data_name}/ap"].append(ap, step=checkpoint_epoch)
+                neptune_run[f"test/{test_data_name}/auc"].append(auc, step=checkpoint_epoch)
+                neptune_run[f"test/{test_data_name}/loss"].append(loss, step=checkpoint_epoch)
 
             if predictions is not None:
                 column_name: str = f"{tag}_epoch_{checkpoint_epoch}"
@@ -479,6 +587,13 @@ def test(
               help="When this argument is provided the testing images will be resized "
                    "so that their biggest dimension does not exceed this value.")
 @click.option("--opt", "extra_options", type=(str, str), multiple=True)
+@click.option(
+    "--device",
+    type=click.Choice(["auto", "cpu", "mps", "cuda"]),
+    default="auto",
+    show_default=True,
+    help="Inference device: auto, cpu, mps, or cuda."
+)
 def infer(
     cfg: Path,
     batch_size: int,
@@ -491,6 +606,7 @@ def infer(
     tag: str,
     resize_to: Optional[int],
     extra_options: tuple[str, str],
+    device: str,
 ) -> None:
     config = get_config({
         "cfg": str(cfg),
@@ -521,10 +637,36 @@ def infer(
     # Load the trained weights' checkpoint.
     model_ckpt: pathlib.Path = find_pretrained_checkpoints(config)[0]
     criterion = losses.build_loss(config)
+
     logger.info(f"Creating model:{config.MODEL.TYPE}/{config.MODEL.NAME}")
+
+
+    if device == "auto":
+        device = get_device()
+    else:
+        if device == "mps" and not torch.backends.mps.is_available():
+            raise click.ClickException("MPS is not available.")
+
+        if device == "cuda" and not torch.cuda.is_available():
+            raise click.ClickException("CUDA is not available.")
+
+        device = torch.device(device)
+
+    logger.info(f"Using inference device: {device}")
+
+
     model = build_cls_model(config)
-    model.cuda()
-    load_pretrained(config, model, logger,  checkpoint_path=model_ckpt, verbose=False)
+
+    model = model.to(device)
+    criterion = criterion.to(device)
+
+    load_pretrained(
+        config,
+        model,
+        logger,
+        checkpoint_path=model_ckpt,
+        verbose=False
+    )
 
     # Infer predictions and compute performance metrics (only on csv inputs with ground-truths).
     for test_data_loader, test_dataset, test_data_name, input_path in zip(test_loaders,
@@ -639,7 +781,8 @@ def tsne(
 
     neptune_tags: list[str] = ["mfm", "tsne"]
     neptune_tags.extend([p.stem for p in test_csv])
-    neptune_run = neptune.init_run(
+
+    neptune_run = init_neptune_run(
         name=config.TAG,
         tags=neptune_tags
     )
@@ -648,8 +791,11 @@ def tsne(
     model_ckpt: pathlib.Path = find_pretrained_checkpoints(config)[0]
 
     logger.info(f"Creating model:{config.MODEL.TYPE}/{config.MODEL.NAME}")
+    device = get_device()
+    logger.info(f"Using t-SNE device: {device}")
+
     model = build_cls_model(config)
-    model.cuda()
+    model.to(device)
     logger.info(str(model))
     n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"Number of Params: {n_parameters}")
@@ -886,8 +1032,9 @@ def train_model(
             log_writer,
             neptune_run
         )
-        neptune_run["train/last_epoch"] = epoch + 1
-        neptune_run["train/epochs_trained"] = epoch + 1 - config.TRAIN.START_EPOCH
+        if neptune_run is not None:
+            neptune_run["train/last_epoch"] = epoch + 1
+            neptune_run["train/epochs_trained"] = epoch + 1 - config.TRAIN.START_EPOCH
 
         # Validate the model.
         acc: float
@@ -899,10 +1046,11 @@ def train_model(
         logger.info(f"Val | Epoch {epoch} | Images: {len(dataset_val)} | ACC: {acc:.3f}")
         logger.info(f"Val | Epoch {epoch} | Images: {len(dataset_val)} | AP: {ap:.3f}")
         logger.info(f"Val | Epoch {epoch} | Images: {len(dataset_val)} | AUC: {auc:.3f}")
-        neptune_run["val/auc"].append(auc)
-        neptune_run["val/ap"].append(ap)
-        neptune_run["val/accuracy"].append(acc)
-        neptune_run["val/loss"].append(loss)
+        if neptune_run is not None:
+            neptune_run["val/auc"].append(auc)
+            neptune_run["val/ap"].append(ap)
+            neptune_run["val/accuracy"].append(acc)
+            neptune_run["val/loss"].append(loss)
 
         # Display the best epochs so far.
         val_accuracy_per_epoch.append(acc)
@@ -937,15 +1085,19 @@ def train_model(
                         f"| AP: {ap:.3f}")
             logger.info(f"Test | {test_data_name} | Epoch {epoch} | Images: {len(test_dataset)} "
                         f"| AUC: {auc:.3f}")
-            neptune_run[f"test/{test_data_name}/acc"].append(acc)
-            neptune_run[f"test/{test_data_name}/ap"].append(ap)
-            neptune_run[f"test/{test_data_name}/auc"].append(auc)
-            neptune_run[f"test/{test_data_name}/loss"].append(loss if not np.isnan(loss) else -100.)
+            if neptune_run is not None:
+                neptune_run[f"test/{test_data_name}/acc"].append(acc)
+                neptune_run[f"test/{test_data_name}/ap"].append(ap)
+                neptune_run[f"test/{test_data_name}/auc"].append(auc)
+                neptune_run[f"test/{test_data_name}/loss"].append(
+                    loss if not np.isnan(loss) else -100.
+                )
 
         # Compute epoch time.
         epoch_time: float = time.time() - epoch_start_time
         logger.info(f"Epoch training time: {epoch_time:.3f}s")
-        neptune_run["train/epoch_train_time"].append(epoch_time)
+        if neptune_run is not None:
+            neptune_run["train/epoch_train_time"].append(epoch_time)
 
         if neptune_run is not None:
             neptune_run.sync()
@@ -954,7 +1106,8 @@ def train_model(
     total_time: float = time.time() - start_time
     total_time_str: str = str(datetime.timedelta(seconds=int(total_time)))
     logger.info(f"Overall training time: {total_time_str}")
-    neptune_run["train/total_train_time"].append(total_time_str)
+    if neptune_run is not None:
+        neptune_run["train/total_train_time"].append(total_time_str)
 
 
 def train_one_epoch(
@@ -969,6 +1122,7 @@ def train_one_epoch(
     neptune_run
 ):
     model.train()
+    device = next(model.parameters()).device
     criterion.train()
     optimizer.zero_grad()
     
@@ -988,17 +1142,17 @@ def train_one_epoch(
         if isinstance(criterion, TripletMarginLoss):
             anchor, positive, negative = batch
             batch_size: int = anchor.size(0)
-            anchor = anchor.cuda(non_blocking=True)
-            positive = positive.cuda(non_blocking=True)
-            negative = negative.cuda(non_blocking=True)
+            anchor = anchor.to(device)
+            positive = positive.to(device)
+            negative = negative.to(device)
             anchor_outputs = model(anchor)
             positive_outputs = model(positive)
             negative_outputs = model(negative)
         else:
             samples, targets, _ = batch
             batch_size: int = samples.size(0)
-            samples = samples.cuda(non_blocking=True)
-            targets = targets.cuda(non_blocking=True)
+            samples = samples.to(device)
+            targets = targets.to(device=device, dtype=torch.float32)
             # Forward pass each augmented view of the batch separately in order to not
             # significantly increase memory requirements.
             outputs_views: list[torch.Tensor] = [
@@ -1006,6 +1160,9 @@ def train_one_epoch(
             ]
             outputs: torch.Tensor = torch.stack(outputs_views, dim=1)
             outputs = outputs if outputs.size(dim=1) > 1 else outputs.squeeze(dim=1)
+
+            if outputs.ndim == 2 and outputs.size(-1) == 1:
+                outputs = outputs.squeeze(-1)
 
         # if mixup_fn is not None:
         #     samples, targets = mixup_fn(samples, targets)
@@ -1037,7 +1194,7 @@ def train_one_epoch(
             if isinstance(criterion, TripletMarginLoss):
                 loss = criterion(anchor_outputs, positive_outputs, negative_outputs)
             else:
-                loss = criterion(outputs.squeeze(), targets)
+                loss = criterion(outputs, targets)
             optimizer.zero_grad()
             if config.AMP_OPT_LEVEL != "O0":
                 with amp.scale_loss(loss, optimizer) as scaled_loss:
@@ -1059,7 +1216,8 @@ def train_one_epoch(
             optimizer.step()
             lr_scheduler.step_update(epoch * num_steps + idx)
 
-        torch.cuda.synchronize()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
 
         loss_meter.update(loss.item(), batch_size)
         norm_meter.update(grad_norm)
@@ -1071,24 +1229,41 @@ def train_one_epoch(
         grad_norm_cpu = (grad_norm.cpu().detach().numpy()
                          if isinstance(grad_norm, torch.Tensor) else grad_norm)
 
-        if log_writer is not None and (idx + 1) % config.TRAIN.ACCUMULATION_STEPS == 0:
-            """ We use epoch_1000x as the x-axis in tensorboard.
-            This calibrates different curves when batch size changes.
-            """
+        if (idx + 1) % config.TRAIN.ACCUMULATION_STEPS == 0:
+            # Shared training step for TensorBoard and Neptune.
             epoch_1000x = int((idx / num_steps + epoch) * 1000)
-            log_writer.add_scalar('train_loss', loss_value_reduce, epoch_1000x)
-            log_writer.add_scalar('grad_norm', grad_norm_cpu, epoch_1000x)
-            log_writer.add_scalar('lr', lr, epoch_1000x)
-            neptune_run["train/loss"].append(
-                inf_nan_to_num(loss_value_reduce, nan_value=-100., inf_value=-50.)
-            )
-            neptune_run["train/grad_norm"].append(
-                inf_nan_to_num(grad_norm_cpu,  nan_value=-100., inf_value=-50.)
-            )
-            neptune_run["train/lr"].append(lr)
+
+            if log_writer is not None:
+                log_writer.add_scalar(
+                    'train_loss', loss_value_reduce, epoch_1000x
+                )
+                log_writer.add_scalar(
+                    'grad_norm', grad_norm_cpu, epoch_1000x
+                )
+                log_writer.add_scalar(
+                    'lr', lr, epoch_1000x
+                )
+
+            if neptune_run is not None:
+                neptune_run["train/loss"].append(
+                    inf_nan_to_num(
+                        loss_value_reduce, nan_value=-100., inf_value=-50.
+                    )
+                )
+                neptune_run["train/grad_norm"].append(
+                    inf_nan_to_num(
+                        grad_norm_cpu, nan_value=-100., inf_value=-50.
+                    )
+                )
+                neptune_run["train/lr"].append(lr)
+
 
         if idx % config.PRINT_FREQ == 0:
-            memory_used = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+            memory_used = (
+                torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+                if device.type == "cuda"
+                else 0.0
+            )
             etas = batch_time.avg * (num_steps - idx)
             logger.info(
                 f'Train: [{epoch}/{config.TRAIN.EPOCHS}][{idx}/{num_steps}]\t'
@@ -1115,6 +1290,8 @@ def validate(
     model.eval()
     criterion.eval()
 
+    device = next(model.parameters()).device
+
     batch_time = AverageMeter()
     loss_meter = AverageMeter()
     cls_metrics: metrics.Metrics = metrics.Metrics(metrics=("auc", "ap", "accuracy"))
@@ -1124,13 +1301,15 @@ def validate(
     end = time.time()
     for idx, (images, target, dataset_idx) in enumerate(data_loader):
         if isinstance(images, list):
-            # In case of arbitrary resolution models the batch is provided as a list of tensors.
-            images = [img.cuda(non_blocking=True) for img in images]
-            # Remove views dimension. Always 1 during inference.
+            images = [img.to(device) for img in images]
+
+            # Remove views dimension.
             images = [img.squeeze(dim=1) for img in images]
+
         else:
-            images = images.cuda(non_blocking=True)
-        target = target.cuda(non_blocking=True)
+            images = images.to(device)
+
+        target = target.to(device=device, dtype=torch.float32)
 
         # Compute output.
         if isinstance(images, list) and config.TEST.EXPORT_IMAGE_PATCHES:
@@ -1184,7 +1363,11 @@ def validate(
         end = time.time()
 
         if idx % config.PRINT_FREQ == 0 and verbose:
-            memory_used = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+            if device.type == "cuda":
+                memory_used = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+            else:
+                memory_used = 0.0
+
             logger.info(
                 f'Test: [{idx}/{len(data_loader)}] | '
                 f'Time {batch_time.val:.3f} ({batch_time.avg:.3f}) | '

@@ -469,7 +469,7 @@ def update_config(config, args):
     if _check_args("data_workers"):
         config.DATA.NUM_WORKERS = args["data_workers"]
     if _check_args("disable_pin_memory"):
-        config.PIN_MEMORY = False
+        config.DATA.PIN_MEMORY = False
     if _check_args("data_prefetch_factor"):
         config.DATA.PREFETCH_FACTOR = args["data_prefetch_factor"]
     # output folder

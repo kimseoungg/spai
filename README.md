@@ -68,6 +68,89 @@ The `--input` option also accepts CSV files containing the paths of the images. 
 files of the evaluation set, included under the `data` directory, can be used as examples.
 For downloading the images of these evaluation CSVs, check the instruction [here](docs/data.md).
 
+
+## Apple Silicon (MPS) Support
+
+SPAI supports inference on Apple Silicon Macs using PyTorch MPS.
+
+### Environment
+
+- macOS with Apple Silicon
+- Python 3.11
+- PyTorch with MPS support
+
+Check MPS availability:
+
+```bash
+python check_mps.py
+```
+
+### Inference
+
+Download the pretrained SPAI checkpoint and place it at:
+
+```text
+weights/spai.pth
+```
+
+The input directory must contain image files directly. Nested directories should not be used as image inputs.
+
+Run inference with automatic device selection:
+
+```bash
+python -m spai infer \
+  --cfg configs/spai_resize224.yaml \
+  --input ./my_images \
+  --model ./weights/spai.pth \
+  --output ./results/mps_inference \
+  --tag spai \
+  --batch-size 1 \
+  --device auto
+```
+
+To explicitly select MPS, replace `--device auto` with `--device mps`.
+
+Supported device options: `auto`, `cpu`, `mps`, and `cuda`.
+
+### Evaluation
+
+Evaluate prediction scores against ground-truth labels:
+
+```bash
+python evaluate_spai.py \
+  --pred results/mps_inference/my_images.csv \
+  --gt ground_truth.csv \
+  --score-column spai
+```
+
+Replace `my_images.csv` with the CSV filename generated from your input directory, and `spai` with the corresponding prediction score column.
+
+The evaluation script reports ROC-AUC, Average Precision, Accuracy, Precision, Recall, F1-score, and the confusion matrix.
+
+### Experimental Notes
+
+A preliminary evaluation was conducted using 22 images (11 real and 11 AI-generated).
+
+| Configuration | ROC-AUC | AP | Accuracy |
+|---|---:|---:|---:|
+| Original resolution | 0.6942 | 0.7534 | 0.6364 |
+| Resize 224 | 0.9504 | 0.9531 | 0.5909 |
+
+These results are preliminary and should not be interpreted as evidence of generalization performance. The evaluation set is small, and preprocessing configurations differ.
+
+The classification threshold of 0.5 was used for Accuracy and other threshold-dependent metrics.
+
+### Development Utilities
+
+Additional scripts are provided:
+
+- `check_mps.py`: Checks Apple Silicon MPS availability and execution.
+- `evaluate_spai.py`: Evaluates prediction CSV files against ground-truth labels.
+- `scripts/verify_optimizer.py`: Checks optimizer parameter coverage and layer-wise learning-rate decay.
+- `scripts/plot_evaluation.py`: Visualizes evaluation results.
+- `prepare_finetune_dataset.py`: Prepares a fine-tuning dataset from the expected source dataset.
+
+
 ## :triangular_ruler: Architecture Overview
 
 <p align="center">

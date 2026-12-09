@@ -42,24 +42,113 @@ def load_checkpoint(config, model, optimizer, lr_scheduler, logger):
         checkpoint = torch.hub.load_state_dict_from_url(
             config.MODEL.RESUME, map_location='cpu', check_hash=True)
     else:
-        checkpoint = torch.load(config.MODEL.RESUME, map_location='cpu')
-    msg = model.load_state_dict(checkpoint['model'], strict=False)
-    logger.info(msg)
+        checkpoint = torch.load(
+            config.MODEL.RESUME,
+            map_location='cpu',
+            weights_only=False
+        )
+    model.load_state_dict(checkpoint['model'], strict=True)
+    logger.info("Model state dict loaded successfully.")
     max_accuracy = 0.0
-    if not config.EVAL_MODE and 'optimizer' in checkpoint and 'lr_scheduler' in checkpoint and 'epoch' in checkpoint:
-        optimizer.load_state_dict(checkpoint['optimizer'])
+    if (
+        not config.EVAL_MODE
+        and 'optimizer' in checkpoint
+        and 'lr_scheduler' in checkpoint
+        and 'epoch' in checkpoint
+    ):
+        saved_optimizer = checkpoint['optimizer']
+        current_optimizer = optimizer.state_dict()
+
+        saved_groups = saved_optimizer['param_groups']
+        current_groups = current_optimizer['param_groups']
+
+        if len(saved_groups) != len(current_groups):
+            raise RuntimeError(
+                "Optimizer parameter group count mismatch: "
+                f"checkpoint={len(saved_groups)}, "
+                f"current={len(current_groups)}. "
+                "Use --pretrained instead of --resume "
+                "to start fine-tuning with a new optimizer."
+            )
+
+        for index, (saved_group, current_group) in enumerate(
+            zip(saved_groups, current_groups)
+        ):
+            # 1. 그룹 이름 검증
+            saved_name = saved_group.get("group_name")
+            current_name = current_group.get("group_name")
+
+            if (
+                saved_name is not None
+                and current_name is not None
+                and saved_name != current_name
+            ):
+                raise RuntimeError(
+                    f"Optimizer group name mismatch at group {index}: "
+                    f"checkpoint={saved_name}, current={current_name}."
+                )
+
+            # 2. 그룹별 파라미터 개수 검증
+            saved_params = saved_group["params"]
+            current_params = current_group["params"]
+
+            if len(saved_params) != len(current_params):
+                raise RuntimeError(
+                    f"Optimizer parameter count mismatch in group {index}: "
+                    f"checkpoint={len(saved_params)}, "
+                    f"current={len(current_params)}."
+                )
+
+            # 3. 파라미터 이름 및 순서 검증
+            saved_param_names = saved_group.get("param_names")
+            current_param_names = current_group.get("param_names")
+
+            if saved_param_names is not None:
+                if current_param_names is None:
+                    raise RuntimeError(
+                        f"Current optimizer group {index} has no param_names, "
+                        "but checkpoint contains them."
+                    )
+
+                if saved_param_names != current_param_names:
+                    raise RuntimeError(
+                        f"Optimizer parameter name/order mismatch in group {index} "
+                        f"({saved_name or current_name})."
+                    )
+            else:
+                logger.warning(
+                    "Checkpoint optimizer group %d has no param_names. "
+                    "Parameter name/order compatibility cannot be verified "
+                    "for this legacy checkpoint.",
+                    index
+                )
+
+        optimizer.load_state_dict(saved_optimizer)
         lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
+
         config.defrost()
         config.TRAIN.START_EPOCH = checkpoint['epoch'] + 1
         config.freeze()
-        if 'amp' in checkpoint and config.AMP_OPT_LEVEL != "O0" and checkpoint['config'].AMP_OPT_LEVEL != "O0":
+
+        if (
+            'amp' in checkpoint
+            and config.AMP_OPT_LEVEL != "O0"
+            and checkpoint.get('config') is not None
+            and checkpoint['config'].AMP_OPT_LEVEL != "O0"
+        ):
             amp.load_state_dict(checkpoint['amp'])
-        logger.info(f"=> loaded successfully '{config.MODEL.RESUME}' (epoch {checkpoint['epoch']})")
+
+        logger.info(
+            f"=> loaded successfully '{config.MODEL.RESUME}' "
+            f"(epoch {checkpoint['epoch']})"
+        )
+
         if 'max_accuracy' in checkpoint:
             max_accuracy = checkpoint['max_accuracy']
 
     del checkpoint
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return max_accuracy
 
 
@@ -112,17 +201,46 @@ def get_grad_norm(parameters, norm_type=2):
     return total_norm
 
 
+
 def auto_resume_helper(output_dir, logger):
-    checkpoints = os.listdir(output_dir)
-    checkpoints = [ckpt for ckpt in checkpoints if ckpt.endswith('pth')]
-    logger.info(f"All checkpoints founded in {output_dir}: {checkpoints}")
-    if len(checkpoints) > 0:
-        latest_checkpoint = max([os.path.join(output_dir, d) for d in checkpoints], key=os.path.getmtime)
-        logger.info(f"The latest checkpoint founded: {latest_checkpoint}")
-        resume_file = latest_checkpoint
-    else:
-        resume_file = None
-    return resume_file
+    if not os.path.isdir(output_dir):
+        logger.info(
+            f"Checkpoint directory does not exist: {output_dir}"
+        )
+        return None
+
+    checkpoints = []
+
+    for filename in os.listdir(output_dir):
+        checkpoint_path = os.path.join(output_dir, filename)
+
+        if (
+            filename.endswith(".pth")
+            and os.path.isfile(checkpoint_path)
+        ):
+            checkpoints.append(checkpoint_path)
+
+    logger.info(
+        f"Available checkpoints in {output_dir}: {checkpoints}"
+    )
+
+    if not checkpoints:
+        logger.info(
+            f"No checkpoint found in {output_dir}."
+        )
+        return None
+
+    latest_checkpoint = max(
+        checkpoints,
+        key=os.path.getmtime
+    )
+
+    logger.info(
+        f"Latest checkpoint found: {latest_checkpoint}"
+    )
+
+    return latest_checkpoint
+
 
 
 def reduce_tensor(tensor):
@@ -168,12 +286,16 @@ def load_pretrained(
     else:
         raise NotImplementedError
 
-    msg = model.load_state_dict(checkpoint_model, strict=False)
+    msg = model.load_state_dict(
+        checkpoint,
+        strict=False
+    )
     if verbose:
         logger.info(msg)
-    
+
     del checkpoint
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     if verbose:
         logger.info(f">>>>>>>>>> loaded successfully '{config.PRETRAINED}'")
 
@@ -182,22 +304,48 @@ def load_pretrained(
 
 def remap_pretrained_keys_swin(model, checkpoint_model, logger):
     state_dict = model.state_dict()
-    
+
     # Geometric interpolation when pre-trained patch size mismatch with fine-tuned patch size
     all_keys = list(checkpoint_model.keys())
     for key in all_keys:
         if "relative_position_bias_table" in key:
+            if key not in state_dict:
+                logger.warning(
+                    f"Skipping {key}: key is absent from current model."
+                )
+                checkpoint_model.pop(key)
+                continue
+
             relative_position_bias_table_pretrained = checkpoint_model[key]
             relative_position_bias_table_current = state_dict[key]
             L1, nH1 = relative_position_bias_table_pretrained.size()
             L2, nH2 = relative_position_bias_table_current.size()
             if nH1 != nH2:
-                logger.info(f"Error in loading {key}, passing......")
+                logger.warning(
+                    f"Skipping {key}: attention head mismatch "
+                    f"(pretrained={nH1}, current={nH2})."
+                )
+                checkpoint_model.pop(key)
+                continue
             else:
                 if L1 != L2:
                     logger.info(f"{key}: Interpolate relative_position_bias_table using geo.")
                     src_size = int(L1 ** 0.5)
                     dst_size = int(L2 ** 0.5)
+
+                    if (
+                        src_size * src_size != L1
+                        or dst_size * dst_size != L2
+                        or src_size < 4
+                        or dst_size < 4
+                    ):
+                        logger.warning(
+                            f"Skipping interpolation for {key}: "
+                            f"invalid relative position table geometry "
+                            f"(source={L1}, target={L2})."
+                        )
+                        checkpoint_model.pop(key)
+                        continue
 
                     def geometric_progression(a, r, n):
                         return a * (1.0 - r ** n) / (1.0 - r)
@@ -236,9 +384,19 @@ def remap_pretrained_keys_swin(model, checkpoint_model, logger):
 
                     for i in range(nH1):
                         z = relative_position_bias_table_pretrained[:, i].view(src_size, src_size).float().numpy()
-                        f_cubic = interpolate.interp2d(x, y, z, kind='cubic')
-                        all_rel_pos_bias.append(torch.Tensor(f_cubic(dx, dy)).contiguous().view(-1, 1).to(
-                            relative_position_bias_table_pretrained.device))
+                        f_cubic = interpolate.RectBivariateSpline(
+                            x, y, z.T, kx=3, ky=3
+                        )
+
+                        interpolated = f_cubic(dx, dy).T
+
+                        all_rel_pos_bias.append(
+                            torch.as_tensor(
+                                interpolated,
+                                dtype=relative_position_bias_table_pretrained.dtype,
+                                device=relative_position_bias_table_pretrained.device
+                            ).contiguous().view(-1, 1)
+                        )
 
                     new_rel_pos_bias = torch.cat(all_rel_pos_bias, dim=-1)
                     checkpoint_model[key] = new_rel_pos_bias
@@ -270,7 +428,7 @@ def remap_pretrained_keys_vit(model, checkpoint_model, logger):
         for i in range(num_layers):
             checkpoint_model["blocks.%d.attn.relative_position_bias_table" % i] = rel_pos_bias.clone()
         checkpoint_model.pop("rel_pos_bias.relative_position_bias_table")
-    
+
     # Geometric interpolation when pre-trained patch size mismatch with fine-tuned patch size
     all_keys = list(checkpoint_model.keys())
     for key in all_keys:
@@ -278,19 +436,89 @@ def remap_pretrained_keys_vit(model, checkpoint_model, logger):
             checkpoint_model.pop(key)
 
         if "relative_position_bias_table" in key:
+            if key not in model.state_dict():
+                logger.warning(
+                    f"Skipping {key}: key is absent from current model."
+                )
+                checkpoint_model.pop(key)
+                continue
+
             rel_pos_bias = checkpoint_model[key]
             src_num_pos, num_attn_heads = rel_pos_bias.size()
-            dst_num_pos, _ = model.state_dict()[key].size()
+            dst_num_pos, dst_num_attn_heads = model.state_dict()[key].size()
+
+            if num_attn_heads != dst_num_attn_heads:
+                logger.warning(
+                    f"Skipping {key}: attention head mismatch "
+                    f"(pretrained={num_attn_heads}, current={dst_num_attn_heads})."
+                )
+                checkpoint_model.pop(key)
+                continue
             dst_patch_shape = model.patch_embed.patch_shape
             if dst_patch_shape[0] != dst_patch_shape[1]:
                 raise NotImplementedError()
-            num_extra_tokens = dst_num_pos - (dst_patch_shape[0] * 2 - 1) * (dst_patch_shape[1] * 2 - 1)
-            src_size = int((src_num_pos - num_extra_tokens) ** 0.5)
-            dst_size = int((dst_num_pos - num_extra_tokens) ** 0.5)
+            num_extra_tokens = (
+                dst_num_pos
+                - (dst_patch_shape[0] * 2 - 1)
+                * (dst_patch_shape[1] * 2 - 1)
+            )
+
+            if (
+                num_extra_tokens < 0
+                or num_extra_tokens > min(src_num_pos, dst_num_pos)
+            ):
+                logger.warning(
+                    f"Skipping {key}: invalid extra token count "
+                    f"({num_extra_tokens})."
+                )
+                checkpoint_model.pop(key)
+                continue
+
+            src_patch_positions = src_num_pos - num_extra_tokens
+            dst_patch_positions = dst_num_pos - num_extra_tokens
+
+            if (
+                src_patch_positions <= 0
+                or dst_patch_positions <= 0
+                or int(src_patch_positions ** 0.5) ** 2 != src_patch_positions
+                or int(dst_patch_positions ** 0.5) ** 2 != dst_patch_positions
+            ):
+                logger.warning(
+                    f"Skipping {key}: invalid relative position bias dimensions."
+                )
+                checkpoint_model.pop(key)
+                continue
+
+            src_size = int(src_patch_positions ** 0.5)
+            dst_size = int(dst_patch_positions ** 0.5)
+
+            # Validate odd grid dimensions.
+            if src_size % 2 == 0 or dst_size % 2 == 0:
+                logger.warning(
+                    f"Skipping {key}: relative position grid "
+                    f"must have odd dimensions "
+                    f"(source={src_size}, target={dst_size})."
+                )
+                checkpoint_model.pop(key)
+                continue
             if src_size != dst_size:
-                logger.info("Position interpolate for %s from %dx%d to %dx%d" % (key, src_size, src_size, dst_size, dst_size))
-                extra_tokens = rel_pos_bias[-num_extra_tokens:, :]
-                rel_pos_bias = rel_pos_bias[:-num_extra_tokens, :]
+                if src_size < 4 or dst_size < 4:
+                    logger.warning(
+                        f"Skipping {key}: cubic interpolation requires "
+                        f"at least 4 positions per axis "
+                        f"(source={src_size}, target={dst_size})."
+                    )
+                    checkpoint_model.pop(key)
+                    continue
+                logger.info(
+                    "Position interpolate for %s from %dx%d to %dx%d"
+                    % (key, src_size, src_size, dst_size, dst_size)
+                )
+                if num_extra_tokens > 0:
+                    extra_tokens = rel_pos_bias[-num_extra_tokens:, :]
+                    rel_pos_bias = rel_pos_bias[:-num_extra_tokens, :]
+                else:
+                    extra_tokens = rel_pos_bias.new_empty((0, rel_pos_bias.shape[1]))
 
                 def geometric_progression(a, r, n):
                     return a * (1.0 - r ** n) / (1.0 - r)
@@ -329,15 +557,25 @@ def remap_pretrained_keys_vit(model, checkpoint_model, logger):
 
                 for i in range(num_attn_heads):
                     z = rel_pos_bias[:, i].view(src_size, src_size).float().numpy()
-                    f = interpolate.interp2d(x, y, z, kind='cubic')
+                    f = interpolate.RectBivariateSpline(
+                        x, y, z.T, kx=3, ky=3
+                    )
+
+                    interpolated = f(dx, dy).T
+
                     all_rel_pos_bias.append(
-                        torch.Tensor(f(dx, dy)).contiguous().view(-1, 1).to(rel_pos_bias.device))
+                        torch.as_tensor(
+                            interpolated,
+                            dtype=rel_pos_bias.dtype,
+                            device=rel_pos_bias.device
+                        ).contiguous().view(-1, 1)
+                    )
 
                 rel_pos_bias = torch.cat(all_rel_pos_bias, dim=-1)
 
                 new_rel_pos_bias = torch.cat((rel_pos_bias, extra_tokens), dim=0)
                 checkpoint_model[key] = new_rel_pos_bias
-    
+
     return checkpoint_model
 
 

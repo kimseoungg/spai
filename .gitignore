@@ -137,3 +137,29 @@ weights
 .DS_Store
 output/
 pretrains/
+# SPAI local datasets
+data/
+evaluation_images/
+
+# SPAI experiment outputs
+results/
+
+# Model checkpoints
+checkpoints/
+runs/
+wandb/
+
+# Local backup files
+*.bak
+*.backup
+*.before_*
+*.cpu_backup
+
+# Local environment records
+pip-freeze-before-spai.txt
+
+# Local spreadsheet
+ground_truth.numbers
+# Local evaluation labels
+/ground_truth.csv
+evaluation_images_flat/

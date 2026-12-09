@@ -190,7 +190,7 @@ class MFM(nn.Module):
             ave_spectrum=config.MODEL.FREQ_LOSS.AVE_SPECTRUM,
             with_matrix=config.MODEL.FREQ_LOSS.WITH_MATRIX,
             log_matrix=config.MODEL.FREQ_LOSS.LOG_MATRIX,
-            batch_matrix=config.MODEL.FREQ_LOSS.BATCH_MATRIX).cuda()
+            batch_matrix=config.MODEL.FREQ_LOSS.BATCH_MATRIX)
         if self.filter_type == 'sr':
             self.sr_factor = config.DATA.SR_FACTOR
             self.sr_mode = config.DATA.INTERPOLATION

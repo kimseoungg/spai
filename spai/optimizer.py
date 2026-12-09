@@ -116,18 +116,36 @@ def build_finetune_optimizer(config, model, logger):
     return optimizer
 
 
+
 def get_vit_layer(name, num_layers):
-    if name in ("cls_token", "mask_token", "pos_embed"):
+    # Remove the prefix used by the full SPAI model.
+    prefix = "mfvit.vit."
+    if name.startswith(prefix):
+        name = name[len(prefix):]
+
+    # Embedding parameters.
+    if name in (
+        "cls_token",
+        "mask_token",
+        "pos_embed",
+        "actual_cls_token",
+        "cls_pos_embed",
+    ):
         return 0
-    elif name.startswith("patch_embed"):
+
+    if name.startswith("patch_embed"):
         return 0
-    elif name.startswith("rel_pos_bias"):
-        return num_layers - 1
-    elif name.startswith("blocks"):
-        layer_id = int(name.split('.')[1])
-        return layer_id + 1
-    else:
-        return num_layers - 1
+
+    # Transformer blocks: 0-based block index -> layer ID starting at 1.
+    if name.startswith("blocks"):
+        parts = name.split(".")
+        if len(parts) > 1 and parts[1].isdigit():
+            layer_id = int(parts[1]) + 1
+            if layer_id < num_layers - 1:
+                return layer_id
+
+    # SPAI-specific modules and final components.
+    return num_layers - 1
 
 
 def get_swin_layer(name, num_layers, depths):
@@ -183,11 +201,13 @@ def get_finetune_param_groups(model, logger, lr, weight_decay, get_layer_func, s
                 "group_name": group_name,
                 "weight_decay": this_weight_decay,
                 "params": [],
+                "param_names": [],
                 "lr": lr * scale,
                 "lr_scale": scale
             }
 
         parameter_group_vars[group_name]["params"].append(param)
+        parameter_group_vars[group_name]["param_names"].append(name)
         parameter_group_names[group_name]["params"].append(name)
     logger.info("Param groups = %s" % json.dumps(parameter_group_names, indent=2))
     return list(parameter_group_vars.values())
