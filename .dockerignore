@@ -1,0 +1,25 @@
+.git
+.venv
+__pycache__
+*.py[cod]
+.DS_Store
+
+data/
+evaluation_images/
+evaluation_images_flat/
+results/
+output/
+runs/
+wandb/
+checkpoints/
+weights/
+
+*.numbers
+.ipynb_checkpoints/
+
+# Docker execution test artifacts
+docker-test-*/
+docker-fft-*.npz
+1,
+.neptune/
+ground_truth.csv

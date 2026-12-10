@@ -699,6 +699,25 @@ def infer(
             test_dataset.update_dataset_csv(
                 column_name, scores, export_dir=Path(output)
             )
+
+            decision_threshold = 0.5
+            binary_predictions: dict[int, bool] = {
+                i: score >= decision_threshold
+                for i, score in scores.items()
+            }
+            test_dataset.update_dataset_csv(
+                f"{column_name}_prediction",
+                binary_predictions,
+                export_dir=Path(output)
+            )
+
+            fake_count = sum(binary_predictions.values())
+            logger.info(
+                f"Predictions | Fake: {fake_count} | "
+                f"Real: {len(binary_predictions) - fake_count} | "
+                f"Threshold: {decision_threshold}"
+            )
+
             if len(attention_masks) == len(scores):
                 test_dataset.update_dataset_csv(
                     f"{column_name}_mask", attention_masks, export_dir=Path(output)
